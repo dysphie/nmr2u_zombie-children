@@ -29,7 +29,7 @@ struct Kid {
     std::vector<void*> clothes, hidden;
     const wchar_t *face = nullptr, *eyes = nullptr;
     void* ragdoll = nullptr;
-    void* hair = nullptr;
+    void *hair = nullptr, *gore = nullptr;
     bool skip = false, told = false;
 };
 static std::map<int, Kid> g_kids;
@@ -174,6 +174,17 @@ static void Reshape(void* mesh) {
     for (int i = 1; i < 6; ++i)
         for (int r = 0; r < 4; ++r)
             for (int c = 1; c < 3; ++c) all.data[i].m[r][c] *= 0.86f;
+}
+
+static void Skull(void* bones) {
+    static const uint64_t head = Name("SK_Head");
+    auto& setups = At<List<char*>>(bones, 0x40);
+    for (int i = 0; i < setups.num; ++i) {
+        auto& capsules = At<List<char>>(setups.data[i], 0x58);
+        if (At<uint64_t>(setups.data[i], 0x28) != head || capsules.num != 1) continue;
+        float& radius = At<float>(capsules.data, 0x60);
+        if (radius > 10.8f && radius < 10.9f) radius *= kWide;
+    }
 }
 
 #pragma pack(push, 4)
@@ -368,6 +379,25 @@ static bool Alone(void* zombie, void* body, Kid& k) {
     return !shared();
 }
 
+static void Fit(void* part, void* body, void* child) {
+    Lead(part, body);
+    void* mesh[1]{};
+    Call(part, "GetSkeletalMeshAsset", mesh);
+    if (mesh[0]) Slim(part, mesh[0], child);
+}
+
+static void* Stump(void* zombie) {
+    static const uint64_t names[]{Name("SKEL_CHR_DMG_Head_Destroyed_01_LODs"), Name("SKEL_CHR_DMG_Head_Half_01_LODs"),
+                                  Name("SKEL_CHR_DMG_Head_Side_L_01_LODs"), Name("SKEL_CHR_DMG_Head_Side_R_01_LODs"),
+                                  Name("CHR_DMG_Head_Small_01_LODs")};
+    for (void* c : Parts(zombie, kSkeletal)) {
+        void* mesh[1]{};
+        Call(c, "GetSkeletalMeshAsset", mesh);
+        if (mesh[0] && std::count(std::begin(names), std::end(names), At<uint64_t>(mesh[0], off::ObjectName))) return c;
+    }
+    return nullptr;
+}
+
 static void Undress(Kid& k) {
     for (void* c : k.clothes) Destroy(c);
     for (void* c : k.hidden)
@@ -392,7 +422,7 @@ static void Dress(void* zombie, void* body, Kid& k) {
         if (k.hair) k.clothes.push_back(k.hair);
         k.face = Pick(kSkin);
         k.eyes = Pick(kEyes);
-        void* voice[1]{Load(L"/Game/WwiseAudio/Switches/Default_Work_Unit/ZombieAge/ZombieAge-Child")};
+        void* voice[1]{Load(L"/Game/WwiseAudio/Switches/Default_Work_Unit/ZombieGender/ZombieGender-Female")};
         if (voice[0])
             for (void* c : Parts(zombie, L"/Script/Kosovo.KAudioComponent")) Call(c, "SetSwitch", voice);
     }
@@ -400,8 +430,16 @@ static void Dress(void* zombie, void* body, Kid& k) {
     void* child[1]{Load(kChild)};
     if (!cloth || !child[0]) return;
     Reshape(child[0]);
+    struct {
+        uint64_t bone;
+        double speed[3];
+    } fall{Name("SK_Pelvis"), {}};
+    bool limp[1]{};
+    Call(body, "IsAnySimulatingPhysics", limp);
+    if (limp[0]) Call(body, "GetPhysicsLinearVelocity", fall);
     Call(body, "SetSkeletalMeshAsset", child);
     if (void* bones = Load(kChild + L"_Physics")) {
+        Skull(bones);
         void*& ragdoll = At<void*>(zombie, kRagdoll);
         if (!k.ragdoll) k.ragdoll = ragdoll;
         ragdoll = bones;
@@ -419,13 +457,27 @@ static void Dress(void* zombie, void* body, Kid& k) {
     Call(body, "SetCastShadow", shadow);
     for (void* c : k.clothes) {
         Lead(c, nullptr);
-        if (c == k.hair) continue;
-        Lead(c, body);
-        void* mesh[1]{};
-        Call(c, "GetSkeletalMeshAsset", mesh);
-        if (mesh[0]) Slim(c, mesh[0], child[0]);
+        if (c != k.hair) Fit(c, body, child[0]);
     }
     if (k.hair) Hair(k.hair, body);
+    if (limp[0]) {
+        k.gore = Stump(zombie);
+        if (k.gore) {
+            struct {
+                uint64_t bone;
+                uint8_t physics;
+            } head{Name("SK_Head"), 0};
+            Call(body, "HideBoneByName", head);
+            Hidden(k.hair, true);
+            Fit(k.gore, body, child[0]);
+        }
+        Call(body, "SetAllBodiesSimulatePhysics", limp);
+        struct {
+            double speed[3];
+            bool add;
+        } push{{fall.speed[0], fall.speed[1], fall.speed[2]}, false};
+        Call(body, "SetAllPhysicsLinearVelocity", push);
+    }
 }
 
 static void Look(void* zombie) {
@@ -459,7 +511,7 @@ static void Look(void* zombie) {
     if (k.clothes.empty()) return;
     for (const wchar_t* kind : {kSkeletal, kStatic})
         for (void* c : Parts(zombie, kind))
-            if (c != body && std::find(k.clothes.begin(), k.clothes.end(), c) == k.clothes.end()) {
+            if (c != body && c != k.gore && std::find(k.clothes.begin(), k.clothes.end(), c) == k.clothes.end()) {
                 Hidden(c, true);
                 if (std::find(k.hidden.begin(), k.hidden.end(), c) == k.hidden.end()) k.hidden.push_back(c);
             }
